@@ -1,0 +1,161 @@
+\PassOptionsToPackage{numbers}{natbib}
+\documentclass{article} % For LaTeX2e
+\usepackage{iclr2024_conference,times}
+
+\usepackage[utf8]{inputenc} % allow utf-8 input
+\usepackage[T1]{fontenc}    % use 8-bit T1 fonts
+\usepackage{hyperref}       % hyperlinks
+\usepackage{url}            % simple URL typesetting
+\usepackage{booktabs}       % professional-quality tables
+\usepackage{amsfonts}       % blackboard math symbols
+\usepackage{nicefrac}       % compact symbols for 1/2, etc.
+\usepackage{microtype}      % microtypography
+\usepackage{titletoc}
+
+\usepackage{subcaption}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{multirow}
+\usepackage{color}
+\usepackage{colortbl}
+\usepackage{cleveref}
+\usepackage{algorithm}
+\usepackage{algorithmicx}
+\usepackage{algpseudocode}
+\usepackage{tikz}
+\usepackage{pgfplots}
+\usepackage{float}
+\usepackage{array}
+\usepackage{tabularx}
+\pgfplotsset{compat=newest}
+
+
+\DeclareMathOperator*{\argmin}{arg\,min}
+\DeclareMathOperator*{\argmax}{arg\,max}
+
+\graphicspath{{../}} % To reference your generated figures, see below.
+
+\title{VeriType: Two-Stage Structured LLM Extraction with Data-Driven Type Constraints for Japanese Document-Level Relation Extraction}
+
+\author{AIRAS}
+
+\newcommand{\fix}{\marginpar{FIX}}
+\newcommand{\new}{\marginpar{NEW}}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+Low-cost large language models (LLMs) are attractive for rapidly building knowledge graphs, but in Japanese document-level relation extraction (DocRE) one-shot triple extraction often yields low precision because many predicted relations are not supported by the document. This is hard because DocRE requires cross-sentence evidence aggregation while the extractor must simultaneously decide entities, relation labels, directionality, and output formatting, so errors compound and hallucinations are common in generative information extraction \cite{xu-2023-large}. We propose VeriType, a reliability-oriented pipeline that separates proposing from judging: a recall-oriented candidate generation step produces schema-valid JSON, a second step verifies candidates in batches under a stricter schema, and a final deterministic filter enforces relation-specific domain and range constraints learned as observed (head_type, tail_type) pairs from the training data. On 10 JacRED dev documents sampled by character-length stratification \cite{ma-2024-building}, VeriType consistently reduces false positives across Gemini Flash configurations, improving precision (e.g., 0.20 to 0.35 on Gemini 2.0 Flash; 0.26 to 0.36 on Gemini 3 Flash Preview without thinking) and achieving a best observed micro-F1 of 0.27. These results show that, even without fine-tuning, combining structured decoding with explicit verification and data-driven type constraints can make low-cost LLM DocRE more usable for precision-sensitive knowledge graph construction.
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+Document-level relation extraction (DocRE) aims to identify semantic relations between entity pairs using evidence distributed across an entire document, rather than within a single sentence. This capability is central to knowledge graph construction from encyclopedic and technical text, where relations may be expressed indirectly, depend on coreference, or require aggregating clues across multiple sentences. DocRED established DocRE as a large-scale benchmark and demonstrated that a substantial fraction of relational facts require multi-sentence reasoning, motivating models that go beyond sentence-level classification \cite{yao-2019-docred}. Subsequent research has proposed a wide range of supervised architectures, but the task remains difficult due to the quadratic number of entity pairs per document, ambiguity in entity mentions, and the need to pool evidence over long contexts \cite{delaunay-2023-comprehensive}.
+
+In Japanese, DocRE research has been constrained by limited gold data. JacRED addresses this gap by releasing a Japanese Wikipedia-based dataset with entity types, relations, and sentence-level evidence \cite{ma-2024-building}. Importantly, JacRED reports that LLM in-context learning baselines perform poorly compared to supervised Japanese DocRE models, suggesting that naive prompting is not sufficient for reliable extraction in this language. This motivates a practical question: if one wants to use low-cost LLMs for Japanese knowledge graph construction without model training, what design choices can improve reliability?
+
+Our focus is precision under budget constraints. In applied pipelines, a common approach is one-shot triple extraction: an LLM reads a full document and outputs a set of (head, relation, tail) triples. In our preliminary observations on JacRED dev documents, this approach produces many false positives, causing low precision. Low precision is especially damaging for downstream graph construction because false triples can propagate through querying and reasoning, requiring expensive manual cleanup.
+
+Why is this hard? One-shot extraction forces an LLM to make several coupled decisions at once: which entity mentions correspond to canonical entities, which relation label (if any) holds for each pair, what directionality applies, and how to serialize predictions into machine-readable output. Generative information extraction is also known to suffer from hallucination and format instability, particularly when the target output must conform to a schema \cite{xu-2023-large}. While schema-constrained decoding can improve structural compliance and sometimes downstream accuracy \cite{geng-2025-generating}, it does not by itself guarantee that the produced facts are grounded in the document.
+
+This paper explores a simple but targeted hypothesis: precision can be improved by decomposing extraction into a recall-oriented proposal step and a precision-oriented verification step, and by adding deterministic constraints that encode simple plausibility knowledge available from training data. We propose VeriType, a two-stage pipeline with structured outputs (JSON Schema-constrained decoding) for both extraction and verification, followed by post-processing that enforces relation-specific type-pair constraints derived from the training set. Conceptually, VeriType separates "find anything that might be true" from "keep only what is supported," and then removes relations that violate empirically observed domain and range patterns.
+
+We verify this idea in a controlled, low-cost evaluation: 10 documents sampled from the JacRED development set using character-length-based stratified sampling. We compare a one-shot baseline against VeriType across multiple Gemini Flash family configurations (Gemini 2.0 Flash, Gemini 2.5 Flash, Gemini 3 Flash Preview), with and without a "thinking" option where available. Using micro-averaged Precision, Recall, and F1 over the 10 documents, VeriType consistently reduces false positives and improves precision across all configurations, with best observed F1 reaching 0.27.
+
+Contributions:
+- We demonstrate that a proposal-and-verification decomposition improves precision for low-cost LLM-based Japanese DocRE, yielding consistent false-positive reductions across multiple Gemini Flash configurations.
+- We introduce a transparent, data-driven post-processing rule for DocRE: relation-specific domain and range filtering via empirically observed (head_type, tail_type) pairs from the training data.
+- We provide a small but controlled empirical study on JacRED dev that isolates pipeline effects by holding documents and base models constant.
+- We analyze failure patterns implied by the logged counts, showing that recall remains the main bottleneck and that "thinking" configurations can interact non-trivially with verification strictness.
+
+Future work should focus on raising recall while preserving precision gains. Candidate-generation prompts may need to better capture implicit or multi-hop relations that are central to DocRE \cite{delaunay-2023-comprehensive}, and the overall pipeline may benefit from improved entity alignment and directionality handling, which appear to be recurring sources of missed true positives in low-cost prompting setups.
+
+\section{Related Work}
+\label{sec:related}
+Our work connects three research threads: (i) document-level relation extraction as a supervised prediction problem, (ii) Japanese DocRE resources and evaluation, and (iii) reliability techniques for LLM-based generative information extraction.
+
+DocRE benchmarks and supervised modeling. DocRED defined DocRE at scale and highlighted the prevalence of cross-sentence evidence, establishing evaluation practices that make the task comparable across approaches \cite{yao-2019-docred}. The broader DocRE literature spans sequence encoders, graph-based reasoning, and transformer-based models, often addressing multi-hop reasoning and evidence aggregation while coping with the quadratic number of entity pairs \cite{delaunay-2023-comprehensive}. However, these methods typically assume supervised training and are evaluated in settings where model parameters are optimized for the dataset. Our paper instead targets a no-training, low-cost regime where the primary lever is pipeline design rather than architecture or fine-tuning; consequently, our experiments compare only LLM-based pipelines under identical model and document conditions, rather than against supervised DocRE systems whose assumptions do not match our deployment constraints.
+
+Japanese DocRE datasets and LLM baselines. JacRED is the first public Japanese Wikipedia-based DocRE benchmark with entity types and evidence sentences, built to overcome limitations of translation-based transfer and topic mismatch in Japanese \cite{ma-2024-building}. JacRED's analysis includes LLM baselines using in-context learning that perform poorly, suggesting that prompt-only approaches are brittle in Japanese DocRE. Our work differs in goal and framing: rather than improving LLM performance through better examples or relation-by-relation querying, we study end-to-end triple extraction with explicit precision control, using JacRED dev as a testbed for pipeline reliability.
+
+Generative IE reliability and structured decoding. Generative information extraction with LLMs is known to face hallucination and schema faithfulness challenges, and the community has increasingly adopted constrained decoding and structured outputs to improve parseability and consistency \cite{xu-2023-large}. Recent work benchmarks JSON Schema-constrained generation and shows that structured decoding can yield high compliance and occasionally improve downstream accuracy \cite{geng-2025-generating}. VeriType is aligned with this direction, but differs by treating structured decoding as one component in a broader reliability pipeline: constrained outputs ensure that decisions are machine-actionable, while a dedicated verification step and deterministic type constraints target factual precision.
+
+Deterministic constraints versus learned global inference. Supervised DocRE research includes forms of global inference and constraint-based reasoning within learned models \cite{delaunay-2023-comprehensive}. Our approach instead uses a simpler, data-driven constraint: relation-specific filtering based on observed head and tail entity type pairs from the training data. This choice is motivated by compatibility with low-cost LLM pipelines, interpretability, and minimal additional computation. The limitation is that such constraints depend on the availability and quality of entity typing and can over-filter when training coverage of valid type combinations is incomplete.
+
+Joint extraction architectures. Joint NER and RE models reduce pipeline error propagation by learning entity and relation predictions together \cite{giorgi-2019-end}. While conceptually relevant, these models require supervised training and are primarily designed for sentence-level or limited-context settings, making them mismatched to our document-level, no-training LLM regime. VeriType can be seen as an alternative strategy for consistency: it decomposes the LLM process into separate proposal and verification roles rather than attempting end-to-end joint optimization.
+
+\section{Background}
+\label{sec:background}
+Task definition and assumptions. Document-level relation extraction (DocRE) maps a document to a set of directed relation instances between entity pairs. Following common DocRE formulations, the input document D is a sequence of sentences together with a set of entities E, where each entity e in E may have multiple mentions and is associated with an entity type type(e). The label set R contains relation types, and the output is a set of triples (h, r, t) with head entity h in E, relation label r in R, and tail entity t in E. DocRED popularized this setting and emphasized that relations may require multi-sentence evidence, which distinguishes DocRE from sentence-level relation extraction \cite{yao-2019-docred}.
+
+Dataset characteristics used in this study. JacRED is a Japanese Wikipedia-based DocRE dataset with evidence sentence annotations, 8 entity types, and 35 relations, created to address the lack of Japanese DocRE resources and to reflect Japanese-native discourse and topic distributions \cite{ma-2024-building}. For our study, the key properties are that JacRED provides gold document-level relation triples for evaluation and entity types that can support type-aware analysis and filtering.
+
+Evaluation protocol and notation. For each document D, let G(D) denote the gold triple set and P(D) the predicted triple set. We aggregate counts across a document collection: true positives TP are triples that appear in both prediction and gold, false positives FP appear only in prediction, and false negatives FN appear only in gold. Micro-averaged Precision is TP / (TP + FP), micro-averaged Recall is TP / (TP + FN), and micro-averaged F1 is the harmonic mean 2PR / (P + R) when both P and R are non-zero. Our experiments report these micro-averaged metrics over a fixed set of 10 JacRED dev documents.
+
+Type-pair statistics derived from training data. Because JacRED includes entity types, one can summarize empirical domain and range patterns for each relation label. For each relation r in R, define T(r) as the set of all observed pairs (type(h), type(t)) such that a training triple (h, r, t) exists with those entity types. This construct is purely data-derived and does not require external ontologies. It can be used as a deterministic plausibility filter at inference time by retaining only predicted triples whose (type(h), type(t)) pair lies in T(r). This assumes that entity typing is reliable and that the training data provides enough coverage of valid type combinations for each relation.
+
+\section{Method}
+\label{sec:method}
+VeriType is designed around a reliability principle: separate the act of proposing candidate facts from the act of accepting them. In one-shot DocRE prompting, an LLM must simultaneously search the document for relational evidence, decide which relations hold, and emit a structured representation. This coupling encourages over-generation and makes it difficult to suppress hallucinated triples without also losing correct ones. VeriType decomposes the process into a recall-oriented proposal stage, a precision-oriented verification stage, and a final deterministic plausibility filter.
+
+Stage 1: candidate generation (recall-oriented). Given a document D, the first stage asks an LLM to generate a set of candidate relation triples. The stage is explicitly tuned for recall: the prompt encourages the model to include plausible candidates even when uncertain, delegating final acceptance to later steps. To reduce output instability and parsing failures, decoding is constrained by a JSON Schema called EXTRACTION_SCHEMA, so the model must emit a syntactically valid JSON object with typed fields describing extracted entities and relation candidates. This design targets a common generative IE failure mode: outputs that are not machine-consumable due to format drift \cite{xu-2023-large}.
+
+Stage 2: candidate verification (precision-oriented). The second stage takes the Stage 1 candidate set and re-evaluates each candidate against the same document D. The goal is to suppress hallucinations and spurious correlations by applying a stricter acceptance criterion: candidates should be rejected unless the relation is supported by the document. Verification is implemented as a second LLM call whose output is constrained by a second schema, VERIFICATION_SCHEMA, which forces the model to return explicit binary decisions for each candidate. For cost control, candidates are verified in batches of size 10 per request. This stage targets the observed DocRE failure mode that one-shot prompting yields many false positives, and it operationalizes a "judge" role that is independent of the "propose" role.
+
+Stage 3: deterministic type-pair filtering (domain and range constraints). Even after verification, some errors can be structurally implausible given the relation label, such as predicting a relation between entity types that never co-occur for that relation in the training data. VeriType therefore applies a deterministic filter using the relation-specific type-pair sets T(r) computed from training data. A verified triple (h, r, t) is retained only if (type(h), type(t)) belongs to T(r). This step is transparent and does not require additional model calls; its intent is to remove a subset of false positives that arise from type mismatches.
+
+Baseline for comparison. The baseline system is one-shot extraction: a single LLM call produces relation triples for a document, followed by simple filtering. It does not include an explicit verification stage and does not apply the type-pair constraint filter.
+
+Implementation scope. The pipeline is implemented using the Gemini API through the Google GenAI SDK, using Structured Outputs for both schemas. Beyond schema-constrained decoding, verification batching (size 10), and type-pair filtering derived from training data, no fine-tuning or external NLP tools are used.
+
+\section{Experimental Setup}
+\label{sec:experimental}
+Data and sampling rationale. Experiments use the JacRED development set \cite{ma-2024-building}. To keep API cost manageable while still covering a range of document complexities, we select 10 documents via character-length-based stratified sampling. This design aims to reduce sampling bias toward only short or only long documents, but it also introduces a clear limitation: results are based on a small evaluation set and should be interpreted as a targeted reliability study rather than a definitive benchmark.
+
+Task instantiation and metrics. The task is document-level triple extraction: for each sampled document, systems output a set of (head, relation, tail) triples. We evaluate using micro-averaged Precision, Recall, and F1 over the 10 documents, computed from aggregated TP, FP, and FN counts.
+
+What is varied versus controlled. We vary two factors: (i) the Gemini Flash model configuration and (ii) the extraction pipeline. The model configurations are Gemini 2.0 Flash, Gemini 2.5 Flash, and Gemini 3 Flash Preview; for Gemini 2.5 Flash and Gemini 3 Flash Preview, we additionally test "thinking" settings of off and a numeric budget 2048 (as recorded in logs). The pipeline factor has two levels: Baseline (one-shot extraction) and Proposed (VeriType two-stage pipeline plus type constraints).
+
+What is held constant. Across all conditions, evaluation uses the same 10 sampled JacRED dev documents and the same micro-averaged metric computation. For a given Gemini configuration, Baseline and Proposed use the same underlying model; differences reflect only pipeline decomposition, verification, and post-processing. Verification batch size is fixed at 10 candidates per request.
+
+Reproducibility-relevant implementation details. The system is implemented using the Google GenAI SDK with Gemini API calls. Structured Outputs are used for schema-constrained decoding in Stage 1 (EXTRACTION_SCHEMA) and Stage 2 (VERIFICATION_SCHEMA). After verification, outputs are filtered using relation-specific (head_type, tail_type) constraints computed from training data. We do not report hardware details because experiments are API-based and the logs do not specify execution hardware.
+
+\section{Results}
+\label{sec:results}
+All results in this section are taken from saved evaluation logs for 10 JacRED dev documents; no additional experiments are introduced. No figures were produced in the logged artifacts (the figures list is empty), so results are summarized in tables and discussed as patterns.
+
+Overall pattern: precision gains via false-positive reduction. Across every tested Gemini configuration, the Proposed pipeline reduces FP counts relative to the Baseline, which consistently increases precision. This aligns with the paper's hypothesis that separating candidate generation from verification, and then applying type-pair constraints, suppresses unsupported triples.
+
+Table 1 summarizes micro-averaged Precision, Recall, and F1, along with TP, FP, and FN, for all configurations.
+
+Table 1: Micro-averaged DocRE performance on 10 JacRED dev documents for Baseline (one-shot) and Proposed (VeriType two-stage + type constraints). Higher Precision/Recall/F1 is better; lower FP/FN is better.
+- Gemini 2.0 Flash, thinking none: Baseline P=0.20 R=0.15 F1=0.17 (TP=22 FP=86 FN=126); Proposed P=0.35 R=0.19 F1=0.25 (TP=28 FP=51 FN=121)
+- Gemini 2.5 Flash, thinking off: Baseline P=0.17 R=0.16 F1=0.17 (TP=24 FP=115 FN=124); Proposed P=0.30 R=0.12 F1=0.17 (TP=18 FP=42 FN=130)
+- Gemini 2.5 Flash, thinking 2048: Baseline P=0.18 R=0.17 F1=0.17 (TP=25 FP=115 FN=123); Proposed P=0.36 R=0.21 F1=0.27 (TP=31 FP=54 FN=117)
+- Gemini 3 Flash Preview, thinking off: Baseline P=0.26 R=0.16 F1=0.20 (TP=24 FP=70 FN=124); Proposed P=0.36 R=0.22 F1=0.27 (TP=32 FP=56 FN=116)
+- Gemini 3 Flash Preview, thinking 2048: Baseline P=0.31 R=0.22 F1=0.26 (TP=33 FP=74 FN=115); Proposed P=0.37 R=0.20 F1=0.26 (TP=30 FP=52 FN=118)
+
+Where F1 improves versus where it saturates. Although precision improves in all cases, F1 improves meaningfully only in some configurations, because verification and filtering can also reduce TP. The clearest gains occur for Gemini 2.0 Flash (F1 0.17 to 0.25) and for Gemini 2.5 Flash with thinking budget 2048 (F1 0.17 to 0.27), as well as for Gemini 3 Flash Preview with thinking off (F1 0.20 to 0.27). In contrast, Gemini 2.5 Flash with thinking off shows precision improvement but reduced recall and no F1 change (0.17 to 0.17), and Gemini 3 Flash Preview with thinking budget 2048 shows identical F1 (0.26 to 0.26) despite fewer false positives.
+
+Observations versus interpretations. Observation: Proposed always reduces FP (e.g., 86 to 51; 115 to 42; 70 to 56; 74 to 52). Interpretation: the verification stage and type-pair constraints are acting as intended as precision filters. Observation: recall remains low overall (0.12 to 0.22) for both Baseline and Proposed. Interpretation: candidate generation and entity alignment are likely the dominant bottlenecks, consistent with the accompanying analysis report that notes entity alignment robustness and relation directionality errors as likely contributors to missed true positives.
+
+Interaction with "thinking" configurations. Observation: enabling thinking improves Baseline performance for Gemini 3 Flash Preview (F1 0.20 to 0.26), but does not consistently improve Proposed performance (F1 0.27 with thinking off versus 0.26 with thinking 2048). Interpretation: the analysis report suggests that while thinking can help one-shot extraction, it may also make verification overly conservative in the Proposed pipeline, reducing TP and offsetting precision gains.
+
+Limitations grounded in the experiment and logs. The evaluation covers only 10 documents, so results are sensitive to sampling variance and are best viewed as a proof-of-concept reliability study. Additionally, because the only reported outcomes are aggregate TP/FP/FN and micro-averaged metrics, we cannot attribute errors to specific relations or document phenomena from the logs alone. Nevertheless, the consistency of FP reductions across all configurations supports the core claim that explicit verification plus type constraints is a robust lever for improving precision in low-cost LLM DocRE.
+
+\section{Conclusion}
+\label{sec:conclusion}
+This study examined a practical reliability gap in low-cost LLM-based Japanese document-level relation extraction: one-shot triple extraction produces many false positives, leading to low precision and limiting its usefulness for knowledge graph construction. Using 10 JacRED dev documents sampled by character-length stratification \cite{ma-2024-building}, we evaluated VeriType, a decomposition-based pipeline that separates recall-oriented candidate generation from precision-oriented verification under schema-constrained decoding, and then applies a transparent, data-driven domain and range filter based on relation-specific observed entity type pairs.
+
+The experiments show a consistent pattern across Gemini Flash configurations: VeriType reduces false positives and increases precision relative to one-shot extraction, with best observed micro-F1 reaching 0.27. At the same time, recall remains low across conditions, and in some configurations the verification and filtering steps appear to reduce true positives enough that F1 does not improve.
+
+Overall, the evidence supports a conceptual takeaway: in a no-training, cost-sensitive setting, precision can be improved through explicit pipeline decomposition and deterministic constraints, without changing the underlying model. The main unresolved issue is recall, suggesting that future work should focus on improving candidate coverage and entity alignment while preserving the precision benefits of verification-driven filtering.
+
+This work was generated by \textsc{AIRAS} \citep{airas2025}.
+
+\bibliographystyle{iclr2024_conference}
+\bibliography{references}
+
+\end{document}
